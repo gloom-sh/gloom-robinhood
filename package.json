@@ -15,7 +15,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0"
+    "@modelcontextprotocol/sdk": "^1.32.2"
   },
   "peerDependencies": {
     "gloomberb": ">=0.12.0"

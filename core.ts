@@ -28,7 +28,7 @@ export const robinhoodConfigSchema: BrokerAdapter["configSchema"] = [{
   options: [{
     label: "Robinhood sign-in (read-only sync)",
     value: "oauth",
-    description: "Gloomberb opens Robinhood in your browser.",
+    description: "Gloom opens Robinhood in your browser.",
   }],
 }];
 
