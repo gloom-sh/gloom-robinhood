@@ -1,4 +1,3 @@
-import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
@@ -6,11 +5,20 @@ import {
   type OAuthClientProvider,
   type OAuthDiscoveryState,
 } from "@modelcontextprotocol/sdk/client/auth.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { OAuthClientInformationMixed, OAuthClientMetadata, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { BrokerAdapter, BrokerConnectionStatus } from "gloomberb/types/broker";
 import type { BrokerInstanceConfig } from "gloomberb/types/config";
 import { normalizeRobinhoodSnapshot, type BrokerPortfolioSnapshot } from "./normalize";
+import {
+  RepeatedSignInError,
+  RobinhoodSignInError,
+  SignInTrace,
+  describeError,
+  startOAuthCallback,
+  type OAuthCallback,
+} from "./sign-in";
 
 const ROBINHOOD_MCP_URL = "https://agent.robinhood.com/mcp/trading";
 export const ROBINHOOD_POSITION_TOOLS = Object.freeze(["get_accounts", "get_equity_positions"]);
@@ -61,24 +69,40 @@ async function openExternal(url: string): Promise<void> {
       : ["xdg-open", url];
   const processHandle = Bun.spawn(command, { stdout: "ignore", stderr: "ignore" });
   const exitCode = await processHandle.exited;
-  if (exitCode !== 0) throw new Error("Gloomberb could not open the Robinhood sign-in page.");
+  if (exitCode !== 0) throw new Error(`${command[0]} exited with code ${exitCode}`);
+}
+
+/**
+ * What Gloom registers as. Robinhood's metadata lists `none` as the only
+ * token endpoint auth method: this is a public client, and PKCE is what binds
+ * the code to it. Asking for `client_secret_post` was a request the server
+ * cannot honour.
+ */
+export function robinhoodClientMetadata(redirectUrl: string): OAuthClientMetadata {
+  return {
+    client_name: "Gloom Robinhood Position Sync",
+    redirect_uris: [redirectUrl],
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  };
 }
 
 class RobinhoodOAuthProvider implements OAuthClientProvider {
+  /** Set once the sign-in page has been opened in this sync. */
+  browserOpened = false;
+  /** Cleared once Robinhood has issued a token in this sync; see RepeatedSignInError. */
+  allowBrowser = true;
+
   constructor(
     readonly redirectUrl: string,
     private readonly oauth: RobinhoodOAuthData,
     private readonly oauthState: string,
+    private readonly openBrowser: (url: string) => Promise<void>,
   ) {}
 
   get clientMetadata() {
-    return {
-      client_name: "Gloomberb Robinhood Position Sync",
-      redirect_uris: [this.redirectUrl],
-      grant_types: ["authorization_code", "refresh_token"],
-      response_types: ["code"],
-      token_endpoint_auth_method: "client_secret_post",
-    };
+    return robinhoodClientMetadata(this.redirectUrl);
   }
 
   state() { return this.oauthState; }
@@ -86,7 +110,17 @@ class RobinhoodOAuthProvider implements OAuthClientProvider {
   saveClientInformation(value: OAuthClientInformationMixed) { this.oauth.clientInformation = value; }
   tokens() { return this.oauth.tokens; }
   saveTokens(value: OAuthTokens) { this.oauth.tokens = value; }
-  async redirectToAuthorization(url: URL) { await openExternal(url.toString()); }
+  async redirectToAuthorization(url: URL) {
+    if (!this.allowBrowser) throw new RepeatedSignInError();
+    this.browserOpened = true;
+    try {
+      await this.openBrowser(url.toString());
+    } catch (error) {
+      throw new RobinhoodSignInError("browser sign-in", {
+        detail: `Gloom could not open the sign-in page in your browser: ${describeError(error)}`,
+      });
+    }
+  }
   saveCodeVerifier(value: string) { this.oauth.codeVerifier = value; }
   codeVerifier() {
     if (!this.oauth.codeVerifier) throw new Error("The Robinhood OAuth verifier is missing.");
@@ -102,98 +136,67 @@ class RobinhoodOAuthProvider implements OAuthClientProvider {
   }
 }
 
-interface OAuthCallback {
-  redirectUrl: string;
-  code: Promise<string>;
-  close(): Promise<void>;
-}
-
-async function startOAuthCallback(expectedState: string): Promise<OAuthCallback> {
-  let resolveCode!: (code: string) => void;
-  let rejectCode!: (error: Error) => void;
-  let settled = false;
-  const code = new Promise<string>((resolve, reject) => {
-    resolveCode = resolve;
-    rejectCode = reject;
-  });
-  let server: Server;
-  const finish = (action: () => void) => {
-    if (settled) return;
-    settled = true;
-    action();
-  };
-  server = createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://127.0.0.1");
-    if (url.pathname !== "/callback") {
-      response.writeHead(404).end("Not found.");
-      return;
-    }
-    const error = url.searchParams.get("error");
-    const state = url.searchParams.get("state");
-    const authorizationCode = url.searchParams.get("code");
-    if (error) {
-      response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-      response.end("Robinhood sign-in failed. Return to Gloomberb.");
-      finish(() => rejectCode(new Error(`Robinhood sign-in failed: ${error}.`)));
-      return;
-    }
-    if (!authorizationCode || state !== expectedState) {
-      response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-      response.end("Gloomberb could not verify this Robinhood sign-in.");
-      finish(() => rejectCode(new Error("Gloomberb could not verify the Robinhood sign-in response.")));
-      return;
-    }
-    response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    response.end("Robinhood is connected. You can close this page and return to Gloomberb.");
-    finish(() => resolveCode(authorizationCode));
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    throw new Error("Gloomberb could not start the Robinhood sign-in callback.");
-  }
-  const timeout = setTimeout(() => {
-    finish(() => rejectCode(new Error("Robinhood sign-in timed out.")));
-  }, 5 * 60_000);
-  return {
-    redirectUrl: `http://127.0.0.1:${address.port}/callback`,
-    code,
-    close: async () => {
-      clearTimeout(timeout);
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
-  };
-}
-
-async function connectMcp(provider: RobinhoodOAuthProvider, callback: OAuthCallback): Promise<{
+interface McpConnection {
   client: Client;
   transport: StreamableHTTPClientTransport;
-}> {
-  const makeConnection = async () => {
-    const transport = new StreamableHTTPClientTransport(new URL(ROBINHOOD_MCP_URL), { authProvider: provider });
-    const client = new Client({ name: "gloom-robinhood-sync", version: "1.0.0" }, { capabilities: {} });
-    await client.connect(transport);
-    return { client, transport };
-  };
-  const transport = new StreamableHTTPClientTransport(new URL(ROBINHOOD_MCP_URL), { authProvider: provider });
-  const client = new Client({ name: "gloom-robinhood-sync", version: "1.0.0" }, { capabilities: {} });
+}
+
+/**
+ * Connects, signing in first when Robinhood asks for it. Each phase starts a
+ * fresh trace, so a failure is pinned to the step that produced it: the first
+ * connect covers discovery, registration and opening the browser; then the
+ * callback; then the token exchange; then the connect with the new token.
+ */
+async function connectMcp(
+  mcpUrl: URL,
+  provider: RobinhoodOAuthProvider,
+  callback: OAuthCallback,
+  trace: SignInTrace,
+): Promise<McpConnection> {
+  const open = (): McpConnection => ({
+    transport: new StreamableHTTPClientTransport(mcpUrl, { authProvider: provider, fetch: trace.fetch }),
+    client: new Client({ name: "gloom-robinhood-sync", version: "1.0.0" }, { capabilities: {} }),
+  });
+
+  trace.begin();
+  const first = open();
   try {
-    await client.connect(transport);
-    return { client, transport };
+    await first.client.connect(first.transport);
+    return first;
   } catch (error) {
-    if (!(error instanceof UnauthorizedError)) {
-      await client.close().catch(() => {});
-      throw error;
-    }
-    const authorizationCode = await callback.code;
-    await transport.finishAuth(authorizationCode);
-    await client.close().catch(() => {});
-    return makeConnection();
+    await first.client.close().catch(() => {});
+    // UnauthorizedError after opening the browser is the SDK saying "now
+    // finish signing in"; anything else is a failure of its own.
+    if (!(error instanceof UnauthorizedError) || !provider.browserOpened) throw trace.describe(error, "MCP connect");
   }
+
+  const authorizationCode = await callback.waitForCode();
+
+  trace.begin();
+  try {
+    await first.transport.finishAuth(authorizationCode);
+  } catch (error) {
+    throw trace.describe(error, "token exchange");
+  }
+  provider.allowBrowser = false;
+
+  trace.begin({ challengeExpected: false });
+  const second = open();
+  try {
+    await second.client.connect(second.transport);
+    return second;
+  } catch (error) {
+    await second.client.close().catch(() => {});
+    throw trace.describe(error, "MCP connect");
+  }
+}
+
+/** Errors from the connection itself, as opposed to what Robinhood's tools answered. */
+function isConnectionFailure(error: unknown, trace: SignInTrace): boolean {
+  return error instanceof StreamableHTTPError
+    || error instanceof OAuthError
+    || error instanceof UnauthorizedError
+    || trace.threw(error);
 }
 
 function toolPayload(result: unknown): unknown {
@@ -243,15 +246,29 @@ function positionArguments(inputSchema: unknown, accountId: string): Record<stri
   return accountKey ? { [accountKey]: accountId } : {};
 }
 
-export async function loadRobinhoodPortfolio(instance: BrokerInstanceConfig): Promise<BrokerPortfolioSnapshot> {
+export interface RobinhoodSyncOptions {
+  /** The Robinhood Trading MCP endpoint; replaced in tests by a local stand-in. */
+  mcpUrl?: string;
+  /** Opens the sign-in page; the system browser unless replaced. */
+  openBrowser?: (url: string) => Promise<void>;
+  /** How long to wait for the browser to come back after sign-in. */
+  callbackTimeoutMs?: number;
+}
+
+export async function loadRobinhoodPortfolio(
+  instance: BrokerInstanceConfig,
+  options: RobinhoodSyncOptions = {},
+): Promise<BrokerPortfolioSnapshot> {
   setStatus(instance.id, "connecting", "Waiting for Robinhood");
+  const mcpUrl = new URL(options.mcpUrl ?? ROBINHOOD_MCP_URL);
   const oauth = cloneOAuth(pendingOAuth.get(instance.id) ?? instance.config.oauth);
   const oauthState = randomBytes(24).toString("hex");
-  const callback = await startOAuthCallback(oauthState);
-  const provider = new RobinhoodOAuthProvider(callback.redirectUrl, oauth, oauthState);
-  let connection: Awaited<ReturnType<typeof connectMcp>> | null = null;
+  const callback = await startOAuthCallback(oauthState, { timeoutMs: options.callbackTimeoutMs });
+  const provider = new RobinhoodOAuthProvider(callback.redirectUrl, oauth, oauthState, options.openBrowser ?? openExternal);
+  const trace = new SignInTrace(mcpUrl);
+  let connection: McpConnection | null = null;
   try {
-    connection = await connectMcp(provider, callback);
+    connection = await connectMcp(mcpUrl, provider, callback, trace);
     const listed = await connection.client.listTools();
     pendingOAuth.set(instance.id, oauth);
     const tools = requireRobinhoodPositionTools(listed.tools);
@@ -267,10 +284,11 @@ export async function loadRobinhoodPortfolio(instance: BrokerInstanceConfig): Pr
     const snapshot = normalizeRobinhoodSnapshot(accountsPayload, positionPayloads);
     setStatus(instance.id, "connected", "Read-only OAuth connection");
     return snapshot;
-  } catch (error) {
+  } catch (caught) {
+    const error = isConnectionFailure(caught, trace) ? trace.describe(caught, "MCP connect") : caught;
     const message = error instanceof Error ? error.message : "Robinhood sync failed.";
     setStatus(instance.id, "error", message);
-    throw new Error(`Gloomberb could not sync Robinhood. ${message}`);
+    throw new Error(`Gloom could not sync Robinhood. ${message}`, { cause: error });
   } finally {
     await connection?.client.close().catch(() => {});
     await callback.close();
@@ -289,7 +307,7 @@ export const robinhoodBroker: BrokerAdapter = {
     options: [{
       label: "Robinhood sign-in (read-only sync)",
       value: "oauth",
-      description: "Gloomberb opens Robinhood in your browser.",
+      description: "Gloom opens Robinhood in your browser.",
     }],
   }],
 

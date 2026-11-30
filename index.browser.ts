@@ -7,12 +7,12 @@ import { robinhoodAdapterCore, robinhoodPluginMeta } from "./core";
  *
  * Robinhood's OAuth flow runs an HTTP server on localhost and speaks MCP over
  * the network, none of which exists in a browser context, so the desktop view
- * gets identity, fields, and status only. Gloomberb wraps this adapter in a
+ * gets identity, fields, and status only. Gloom wraps this adapter in a
  * remote one that forwards every operation to the Bun process, so these bodies
  * are a guard rail rather than a code path anyone reaches.
  */
 function backendOnly(): never {
-  throw new Error("Robinhood sync runs in the Gloomberb backend.");
+  throw new Error("Robinhood sync runs in the Gloom backend.");
 }
 
 export const robinhoodBroker: BrokerAdapter = {

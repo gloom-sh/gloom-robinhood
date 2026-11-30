@@ -97,6 +97,6 @@ describe("browser entry", () => {
   test("refuses to sync in the renderer rather than failing obscurely", () => {
     expect(() => browserPlugin.broker!.importPositions({
       id: "rh", brokerType: "robinhood", label: "Robinhood", enabled: true, config: {},
-    })).toThrow("runs in the Gloomberb backend");
+    })).toThrow("runs in the Gloom backend");
   });
 });
